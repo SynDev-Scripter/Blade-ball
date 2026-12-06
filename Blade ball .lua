@@ -1,6 +1,6 @@
 --[[
     Auto Parry + Discord Logger
-    Updated & Optimized Version
+    Updated Luau Script
 ]]
 
 local Players = game:GetService("Players")
@@ -13,32 +13,40 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 
--- Custom Executor HTTP function resolver
-local http_request = (syn and syn.request) or (http and http.request) or http_request or request or (fluxus and fluxus.request)
+local httpRequest = (syn and syn.request)
+    or (http and http.request)
+    or http_request
+    or request
+    or (fluxus and fluxus.request)
 
 -- ======================
 -- CONFIG
 -- ======================
 local Config = {
-    -- Distance & Clash Parameters
-    BaseReactionWindow = 0.18,   -- Base trigger window (seconds)
-    PingScalar = 0.85,           -- Ping adjustment multiplier
-    CloseClashDistance = 25,     -- Distance to enter instant-clash mode
-    FarDistanceThreshold = 100,  -- Distance threshold for long-range scaling
-    
+    ToggleKey = Enum.KeyCode.K,
+
+    -- Timing & Distance Parameters
+    BaseReactionWindow = 0.18,
+    PingScalar = 0.85,
+    CloseClashDistance = 25,
+    FarDistanceThreshold = 100,
+    FarWindowMultiplier = 0.75,
+    InboundDotThreshold = -0.2,
+
     -- Speed Scaling
     SpeedScalingFactor = 0.0008,
-    
+
     -- Lockout (Cooldown between parries)
-    MinLockout = 0.005,          -- Ultra-low lockout for fast close clashes
+    MinLockout = 0.015,
     MaxLockout = 0.2,
 
-    -- Discord
-    WebhookURL = "https://discord.com/api/webhooks/1550682285664239738/d6iIio921QjeDsuXieisBVb1WfYLDJ3m7IDr75dod5hOeQdddI6OtvvfxkVPrmKx1KYU",
+    -- Discord (Leave blank or set per-user before public distribution)
+    WebhookURL = "",
     LogEnabled = true,
     LogParries = true,
     LogToggles = true,
     LogDeaths = true,
+    LogCooldown = 0.6,
 }
 
 -- ======================
@@ -46,10 +54,15 @@ local Config = {
 -- ======================
 local AutoParryEnabled = false
 local IsParried = false
-local TargetConnection = nil
-local LastLogTime = 0
 local ParryCount = 0
 local SessionStart = os.time()
+local LastLogTime = 0
+local LockoutToken = 0
+
+local CachedBall = nil
+local TargetConn = nil
+local BallRemovedConn = nil
+local Connections = {}
 
 -- ======================
 -- UTILS
@@ -59,120 +72,151 @@ local function Notify(title, text)
         StarterGui:SetCore("SendNotification", {
             Title = title,
             Text = text,
-            Duration = 2.2
+            Duration = 2.2,
         })
     end)
 end
 
-local function GetPing()
-    local success, ping = pcall(function()
-        local item = Stats.Network.ServerStatsItem:FindFirstChild("Data Ping")
-        if item then
-            return item:GetValue() / 1000
+local function GetPingSeconds()
+    local ok, ping = pcall(function()
+        local netStats = Stats:FindFirstChild("Network")
+        local serverStats = netStats and netStats:FindFirstChild("ServerStatsItem")
+        local dataPing = serverStats and serverStats:FindFirstChild("Data Ping")
+        if dataPing and typeof(dataPing.GetValue) == "function" then
+            return dataPing:GetValue() / 1000
         end
         return LocalPlayer:GetNetworkPing()
     end)
-    return success and ping or 0.04
+    return (ok and typeof(ping) == "number" and ping >= 0) and ping or 0.04
 end
 
-local function GetBall()
+local function FindActiveBall()
     local ballsFolder = workspace:FindFirstChild("Balls")
-    if not ballsFolder then return nil end
+    if not ballsFolder then
+        return nil
+    end
 
     for _, ball in ipairs(ballsFolder:GetChildren()) do
-        if ball:GetAttribute("realBall") or ball:FindFirstChild("zoomies") then
+        if ball:IsA("BasePart") and (ball:GetAttribute("realBall") or ball:FindFirstChild("zoomies")) then
             return ball
         end
     end
+
     return nil
+end
+
+local function SetParryLockout(duration)
+    LockoutToken += 1
+    local currentToken = LockoutToken
+    IsParried = true
+
+    task.delay(duration, function()
+        if LockoutToken == currentToken then
+            IsParried = false
+        end
+    end)
+end
+
+local function ClearParryLockout()
+    LockoutToken += 1
+    IsParried = false
 end
 
 -- ======================
 -- DISCORD LOGGER
 -- ======================
 local function SendDiscordLog(title, description, color, fields)
-    if not Config.LogEnabled or Config.WebhookURL == "" or Config.WebhookURL == "YOUR_WEBHOOK_URL_HERE" then
+    if not Config.LogEnabled then
+        return
+    end
+
+    local url = Config.WebhookURL
+    if typeof(url) ~= "string" or url == "" or url == "YOUR_WEBHOOK_URL_HERE" then
         return
     end
 
     local now = os.clock()
-    if now - LastLogTime < 0.5 then return end
+    if now - LastLogTime < Config.LogCooldown then
+        return
+    end
     LastLogTime = now
-
-    local embed = {
-        title = title,
-        description = description,
-        color = color or 5793266,
-        timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-        footer = {
-            text = "Auto Parry Logger • " .. LocalPlayer.Name
-        },
-        fields = fields or {}
-    }
 
     local payload = HttpService:JSONEncode({
         username = "Blade Ball Logger",
-        embeds = { embed }
+        embeds = {
+            {
+                title = title,
+                description = description,
+                color = color or 5793266,
+                timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+                footer = {
+                    text = "Auto Parry Logger • " .. LocalPlayer.Name,
+                },
+                fields = fields or {},
+            },
+        },
     })
 
     task.spawn(function()
         pcall(function()
-            if http_request then
-                http_request({
-                    Url = Config.WebhookURL,
+            if typeof(httpRequest) == "function" then
+                httpRequest({
+                    Url = url,
                     Method = "POST",
                     Headers = {
-                        ["Content-Type"] = "application/json"
+                        ["Content-Type"] = "application/json",
                     },
-                    Body = payload
+                    Body = payload,
                 })
             else
-                HttpService:PostAsync(
-                    Config.WebhookURL,
-                    payload,
-                    Enum.HttpContentType.ApplicationJson
-                )
+                HttpService:PostAsync(url, payload, Enum.HttpContentType.ApplicationJson)
             end
         end)
     end)
 end
 
 local function LogParry(distance, speed, timeToReach, method)
-    if not Config.LogParries then return end
+    if not Config.LogParries then
+        return
+    end
     ParryCount += 1
 
     SendDiscordLog(
-        "✅ Parry Fired",
-        "Successfully triggered a parry",
+        "Parry Fired",
+        "Triggered a parry action",
         5763719,
         {
             { name = "Distance", value = string.format("%.1f studs", distance), inline = true },
             { name = "Speed", value = string.format("%.1f", speed), inline = true },
             { name = "Time to Hit", value = string.format("%.3fs", timeToReach), inline = true },
-            { name = "Method", value = method or "Unknown", inline = true },
+            { name = "Method", value = method or "None", inline = true },
             { name = "Total Parries", value = tostring(ParryCount), inline = true },
-            { name = "Ping", value = string.format("%.0fms", GetPing() * 1000), inline = true },
+            { name = "Ping", value = string.format("%.0fms", GetPingSeconds() * 1000), inline = true },
         }
     )
 end
 
-local function LogToggle(state)
-    if not Config.LogToggles then return end
+local function LogToggle(enabled)
+    if not Config.LogToggles then
+        return
+    end
     SendDiscordLog(
-        state and "🟢 Auto Parry Enabled" or "🔴 Auto Parry Disabled",
-        state and "Script is now active" or "Script has been turned off",
-        state and 5763719 or 15548997
+        enabled and "Auto Parry Enabled" or "Auto Parry Disabled",
+        enabled and "Script is now active" or "Script has been turned off",
+        enabled and 5763719 or 15548997
     )
 end
 
 local function LogDeath()
-    if not Config.LogDeaths then return end
+    if not Config.LogDeaths then
+        return
+    end
     SendDiscordLog(
-        "💀 Player Died",
-        "Character died / reset",
+        "Player Died",
+        "Character died or reset",
         15158332,
         {
-            { name = "Parries this life", value = tostring(ParryCount), inline = true },
+            { name = "Parries This Life", value = tostring(ParryCount), inline = true },
             { name = "Session Time", value = string.format("%ds", os.time() - SessionStart), inline = true },
         }
     )
@@ -182,177 +226,214 @@ end
 -- ======================
 -- PARRY INPUT
 -- ======================
+local function FindParryRemote()
+    local direct = ReplicatedStorage:FindFirstChild("ParryAttempt", true)
+    if direct and direct:IsA("RemoteEvent") then
+        return direct
+    end
+
+    local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
+    local buttonRemote = remotesFolder and remotesFolder:FindFirstChild("ParryButtonPress")
+    if buttonRemote and buttonRemote:IsA("RemoteEvent") then
+        return buttonRemote
+    end
+
+    return nil
+end
+
 local function FireParryInput()
-    local method = "None"
+    local methods = {}
 
     if typeof(mouse1click) == "function" then
         task.spawn(mouse1click)
-        method = "mouse1click"
+        table.insert(methods, "mouse1click")
     end
 
-    if keypress and keyrelease then
+    if typeof(keypress) == "function" and typeof(keyrelease) == "function" then
         task.spawn(function()
             keypress(0x46)
             task.wait(0.005)
             keyrelease(0x46)
         end)
-        method = method == "None" and "keypress F" or method .. " + keypress F"
+        table.insert(methods, "keypress F")
     end
 
-    local remote = ReplicatedStorage:FindFirstChild("ParryAttempt", true)
-        or (ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("ParryButtonPress"))
-
-    if remote and remote:IsA("RemoteEvent") then
+    local remote = FindParryRemote()
+    if remote then
         remote:FireServer()
-        method = method == "None" and "Remote" or method .. " + Remote"
+        table.insert(methods, "Remote")
     end
 
-    return method
+    return #methods > 0 and table.concat(methods, " + ") or "None"
 end
 
 -- ======================
--- TARGET LISTENER
+-- BALL & CHARACTER TRACKING
 -- ======================
-local function ResetTargetListener()
-    if TargetConnection then
-        TargetConnection:Disconnect()
-        TargetConnection = nil
+local function DisconnectBallListeners()
+    if TargetConn then
+        TargetConn:Disconnect()
+        TargetConn = nil
     end
-
-    local ball = GetBall()
-    if ball then
-        TargetConnection = ball:GetAttributeChangedSignal("target"):Connect(function()
-            IsParried = false
-        end)
+    if BallRemovedConn then
+        BallRemovedConn:Disconnect()
+        BallRemovedConn = nil
     end
 end
 
--- ======================
--- CHARACTER HANDLING
--- ======================
-local function OnCharacterAdded(char)
-    IsParried = false
-    local humanoid = char:WaitForChild("Humanoid", 8)
+local function BindBall(ball)
+    DisconnectBallListeners()
+    CachedBall = ball
+    ClearParryLockout()
+
+    if not ball then
+        return
+    end
+
+    TargetConn = ball:GetAttributeChangedSignal("target"):Connect(function()
+        ClearParryLockout()
+    end)
+
+    BallRemovedConn = ball.AncestryChanged:Connect(function(_, parent)
+        if not parent and CachedBall == ball then
+            CachedBall = nil
+            DisconnectBallListeners()
+            ClearParryLockout()
+        end
+    end)
+end
+
+local function RefreshBall()
+    local ball = FindActiveBall()
+    if ball ~= CachedBall then
+        BindBall(ball)
+    end
+    return CachedBall
+end
+
+local function OnCharacterAdded(character)
+    ClearParryLockout()
+    local humanoid = character:WaitForChild("Humanoid", 8)
     if humanoid then
-        humanoid.Died:Connect(function()
-            LogDeath()
-        end)
+        humanoid.Died:Connect(LogDeath)
     end
 end
 
 if LocalPlayer.Character then
     OnCharacterAdded(LocalPlayer.Character)
 end
-LocalPlayer.CharacterAdded:Connect(OnCharacterAdded)
+table.insert(Connections, LocalPlayer.CharacterAdded:Connect(OnCharacterAdded))
 
--- ======================
--- TOGGLE
--- ======================
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if gameProcessed then return end
-    if input.KeyCode == Enum.KeyCode.K then
+table.insert(Connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then
+        return
+    end
+    if input.KeyCode == Config.ToggleKey then
         AutoParryEnabled = not AutoParryEnabled
         Notify("Auto Parry", AutoParryEnabled and "ENABLED" or "DISABLED")
         LogToggle(AutoParryEnabled)
     end
-end)
+end))
 
--- ======================
--- BALL FOLDER LISTENER
--- ======================
-local ballsFolder = workspace:WaitForChild("Balls", 8)
-if ballsFolder then
-    ballsFolder.ChildAdded:Connect(ResetTargetListener)
-    ResetTargetListener()
-end
+task.spawn(function()
+    local ballsFolder = workspace:WaitForChild("Balls", 10)
+    if not ballsFolder then
+        return
+    end
+
+    table.insert(Connections, ballsFolder.ChildAdded:Connect(function()
+        RefreshBall()
+    end))
+
+    table.insert(Connections, ballsFolder.ChildRemoved:Connect(function()
+        RefreshBall()
+    end))
+
+    RefreshBall()
+end)
 
 -- ======================
 -- MAIN LOOP
 -- ======================
-RunService.PreRender:Connect(function()
-    if not AutoParryEnabled or IsParried then return end
-
-    local ball = GetBall()
-    local character = LocalPlayer.Character
-    local hrp = character and character:FindFirstChild("HumanoidRootPart")
-
-    if not ball or not hrp then return end
-    if ball:GetAttribute("target") ~= LocalPlayer.Name then return end
-
-    local velocityVector = Vector3.zero
-    local speed = 0
-    local zoomies = ball:FindFirstChild("zoomies")
-
-    if zoomies and zoomies:IsA("LinearVelocity") then
-        velocityVector = zoomies.VectorVelocity
-        speed = velocityVector.Magnitude
-    else
-        velocityVector = ball.AssemblyLinearVelocity
-        speed = velocityVector.Magnitude
-    end
-
-    if speed <= 0 then return end
-
-    local playerToBall = ball.Position - hrp.Position
-    local distance = playerToBall.Magnitude
-    local timeToReach = distance / speed
-
-    local ballDirection = velocityVector.Unit
-    local directionDot = playerToBall.Unit:Dot(ballDirection)
-    local isHeadingTowards = directionDot < 0.2
-
-    local ping = GetPing()
-
-    -- 1. CLOSE CLASH MODE (< 25 studs)
-    if distance <= Config.CloseClashDistance then
-        IsParried = true
-        local method = FireParryInput()
-        LogParry(distance, speed, timeToReach, method .. " [Close Clash]")
-
-        task.delay(Config.MinLockout, function()
-            IsParried = false
-        end)
+table.insert(Connections, RunService.PreRender:Connect(function()
+    if not AutoParryEnabled or IsParried then
         return
     end
 
-    -- 2. DYNAMIC TIMING (Medium & Far Clashes)
-    if isHeadingTowards then
+    local ball = (CachedBall and CachedBall.Parent) and CachedBall or RefreshBall()
+    if not ball then
+        return
+    end
+
+    if ball:GetAttribute("target") ~= LocalPlayer.Name then
+        return
+    end
+
+    local character = LocalPlayer.Character
+    local hrp = character and character:FindFirstChild("HumanoidRootPart")
+    if not hrp then
+        return
+    end
+
+    local zoomies = ball:FindFirstChild("zoomies")
+    local velocity = (zoomies and zoomies:IsA("LinearVelocity"))
+        and zoomies.VectorVelocity
+        or ball.AssemblyLinearVelocity
+
+    local speed = velocity.Magnitude
+    if speed <= 0 then
+        return
+    end
+
+    local toBall = ball.Position - hrp.Position
+    local distance = toBall.Magnitude
+    if distance <= 0 then
+        return
+    end
+
+    local timeToReach = distance / speed
+    local toBallDir = toBall / distance
+    local ballDir = velocity.Unit
+    local inboundDot = toBallDir:Dot(ballDir)
+    local ping = GetPingSeconds()
+
+    -- 1. Close clash
+    if distance <= Config.CloseClashDistance then
+        SetParryLockout(Config.MinLockout)
+        local method = FireParryInput()
+        LogParry(distance, speed, timeToReach, method .. " [Close Clash]")
+        return
+    end
+
+    -- 2. Medium & long range
+    if inboundDot <= Config.InboundDotThreshold then
         local dynamicBase = Config.BaseReactionWindow
-        
         if distance > Config.FarDistanceThreshold then
-            dynamicBase = dynamicBase * 0.75
+            dynamicBase *= Config.FarWindowMultiplier
         end
 
-        local speedBonus = speed * Config.SpeedScalingFactor
-        local triggerWindow = dynamicBase + (ping * Config.PingScalar) + speedBonus
-
+        local triggerWindow = dynamicBase + (ping * Config.PingScalar) + (speed * Config.SpeedScalingFactor)
         if timeToReach <= triggerWindow then
-            IsParried = true
-
-            local method = FireParryInput()
-            LogParry(distance, speed, timeToReach, method .. " [Long Range]")
-
             local lockoutDelay = math.clamp(timeToReach * 0.25, Config.MinLockout, Config.MaxLockout)
-            task.delay(lockoutDelay, function()
-                IsParried = false
-            end)
+            SetParryLockout(lockoutDelay)
+            local method = FireParryInput()
+            LogParry(distance, speed, timeToReach, method .. " [Dynamic]")
         end
     end
-end)
+end))
 
 -- Startup log
 task.delay(1, function()
     SendDiscordLog(
-        "🚀 Script Loaded",
-        "Auto Parry + Discord Logger started successfully",
+        "Script Loaded",
+        "Auto Parry + Discord Logger initialized",
         3447003,
         {
             { name = "Player", value = LocalPlayer.Name, inline = true },
             { name = "UserId", value = tostring(LocalPlayer.UserId), inline = true },
-            { name = "Ping", value = string.format("%.0fms", GetPing() * 1000), inline = true },
+            { name = "Ping", value = string.format("%.0fms", GetPingSeconds() * 1000), inline = true },
         }
     )
 end)
 
-print("[Auto Parry] Loaded successfully")
-print("Press K to toggle | Discord logging active")
+print("[Auto Parry] Loaded successfully | Press K to toggle")
